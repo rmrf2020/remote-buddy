@@ -174,12 +174,12 @@ struct BluetoothReconnectWakeTests {
         defer { bridge.stop() }
         bridge.shouldRun = true
 
-        // 1. Unexpected disconnect from .ready (e.g. MIC failure) still allows first rising-edge recovery
+        // 1. Unexpected non-sleep disconnect from .ready (e.g. CBError.unknown) still allows first rising-edge recovery
         //    with the BTLEServer encryption settle delay, and keeps backoff intact until the work executes.
         bridge.simulateReadyStateForTesting()
         let unexpectedError = NSError(
             domain: CBErrorDomain,
-            code: CBError.connectionTimeout.rawValue
+            code: CBError.unknown.rawValue
         )
         bridge.handleDisconnect(error: unexpectedError)
         #expect(!bridge.isSystemConnectedWakeSuppressedForTesting)

@@ -4,11 +4,14 @@ import Foundation
 enum BluetoothBatteryPollingPolicy {
     static let interval: TimeInterval = 30 * 60
 
+    /// Background GATT battery polling keeps dry-cell remotes awake by periodically
+    /// resetting their firmware inactivity sleep timer. Battery level is already read
+    /// once on GATT connect and on-demand when the user inspects settings.
     static func shouldPoll(
         supportsNotifications: Bool,
         isNotifying: Bool
     ) -> Bool {
-        !supportsNotifications || !isNotifying
+        false
     }
 }
 

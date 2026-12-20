@@ -147,6 +147,11 @@ final class BluetoothRemoteBridge: NSObject {
     var batteryStatusNeedsPolling = false
     var batteryRefreshWorkItem: DispatchWorkItem?
     var batteryPollingActive = false
+    /// Release an idle GATT connection after inactivity so dry-cell remotes (e.g. G9N9N)
+    /// can return to deep sleep instead of staying in an active BLE connection.
+    static let defaultIdleDisconnectInterval: TimeInterval = 5 * 60
+    var idleDisconnectInterval: TimeInterval? = defaultIdleDisconnectInterval
+    var idleDisconnectWorkItem: DispatchWorkItem?
     var hasObservedBatteryLevel = false
     var lastObservedBatteryLevel: Int?
     var hasObservedPowerState = false
@@ -519,6 +524,7 @@ final class BluetoothRemoteBridge: NSObject {
         initializationTimeoutWorkItem?.cancel()
         capabilitiesRetryWorkItem?.cancel()
         batteryRefreshWorkItem?.cancel()
+        idleDisconnectWorkItem?.cancel()
         microphoneKeepalive?.cancel()
         cancelAudioStallWatchdog()
         streamStopWatchdog?.cancel()
@@ -558,6 +564,7 @@ final class BluetoothRemoteBridge: NSObject {
         shouldRun = false
         reconnectWorkItem?.cancel()
         stopBatteryPolling(reason: "bridge_stopped")
+        cancelIdleDisconnectTimer()
         reconnectPolicy.reset()
         systemConnectedWakeGate.reset()
         systemConnectedSettleSatisfied = false
@@ -633,6 +640,16 @@ final class BluetoothRemoteBridge: NSObject {
             return
         }
         let centralState = central.map { String($0.state.rawValue) } ?? "none"
+        if targetIdentifier != nil,
+           reconnectPolicy.isIdleSleepPaused,
+           reason == "system_wake" || reason == "session_activated" {
+            AppLogger.shared.write(
+                "BLE RECOVERY phase=skipped cause=remote_idle_sleep trigger=\(reason) " +
+                    "state=\(state.logDescription) lifecycle=\(String(describing: lifecycle))"
+            )
+            enterPassiveIdleSleepWait()
+            return
+        }
         AppLogger.shared.write(
             "BLE RECOVERY phase=requested trigger=\(reason) state=\(state.logDescription) " +
                 "lifecycle=\(String(describing: lifecycle)) " +
@@ -646,13 +663,18 @@ final class BluetoothRemoteBridge: NSObject {
         if suspended {
             guard systemSuspension.suspend(phase: lifecycle) else { return }
             stopBatteryPolling(reason: "system_suspended")
+            cancelIdleDisconnectTimer()
             stopScan()
-            if !lifecycle.isReady {
+            if !streaming && !microphoneOpened {
                 disconnectWatchdog.cancel()
                 if let central,
                    let peripheral,
                    peripheral.state != .disconnected {
                     requestedReconnectDelay = nil
+                    if lifecycle.isReady, targetIdentifier != nil {
+                        reconnectPolicy.pauseCachedTargetRetrieval()
+                        systemConnectedWakeGate.recordUnreadyFailure()
+                    }
                     lifecycle = .disconnecting(lifecycle.generation ?? generationCounter)
                     central.cancelPeripheralConnection(peripheral)
                 }
@@ -675,6 +697,7 @@ final class BluetoothRemoteBridge: NSObject {
         guard systemSuspension.resume() else { return }
         if let generation = currentGeneration(), lifecycle.isReady {
             updateBatteryPollingSchedule(generation: generation)
+            resetIdleDisconnectTimer(reason: "system_resumed")
         }
         AppLogger.shared.write(
             "BLE SYSTEM_SUSPENSION phase=completed result=resumed reason=\(reason) " +
@@ -685,10 +708,97 @@ final class BluetoothRemoteBridge: NSObject {
     func resumeConnectionCycleIfNeeded(reason: String) {
         guard shouldRun, !lifecycle.isReady else { return }
         guard systemSuspension.consumeConnectionCycleNeeded() else { return }
+        if targetIdentifier != nil, reconnectPolicy.isIdleSleepPaused {
+            AppLogger.shared.write(
+                "BLE SYSTEM_SUSPENSION phase=recovering result=passive_idle_wait reason=\(reason) " +
+                    "lifecycle=\(String(describing: lifecycle))"
+            )
+            enterPassiveIdleSleepWait()
+            return
+        }
         AppLogger.shared.write(
             "BLE SYSTEM_SUSPENSION phase=recovering result=requested reason=\(reason) " +
                 "lifecycle=\(String(describing: lifecycle))"
         )
         reconnectNow(trigger: .passiveRecovery)
+    }
+
+    func resetIdleDisconnectTimer(reason: String) {
+        cancelIdleDisconnectTimer()
+        guard shouldRun,
+              !systemSuspension.isSuspended,
+              targetIdentifier != nil,
+              !streaming,
+              !microphoneOpened,
+              let interval = idleDisconnectInterval,
+              interval > 0,
+              case let .ready(generation) = lifecycle
+        else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.idleDisconnectWorkItem = nil
+            guard self.shouldRun,
+                  !self.systemSuspension.isSuspended,
+                  self.lifecycle == .ready(generation),
+                  !self.streaming,
+                  !self.microphoneOpened
+            else { return }
+            AppLogger.shared.write(
+                "BLE IDLE_SLEEP phase=disconnecting reason=inactivity_timeout " +
+                    "last_activity=\(reason) idle_s=\(Int(interval.rounded()))"
+            )
+            self.enterIdleSleepDisconnect()
+        }
+        idleDisconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
+    }
+
+    func cancelIdleDisconnectTimer() {
+        idleDisconnectWorkItem?.cancel()
+        idleDisconnectWorkItem = nil
+    }
+
+    func enterIdleSleepDisconnect() {
+        cancelIdleDisconnectTimer()
+        stopBatteryPolling(reason: "idle_sleep")
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnectPolicy.pauseCachedTargetRetrieval()
+        systemConnectedWakeGate.recordUnreadyFailure()
+        publishReconnectingState()
+        if let central, let peripheral, peripheral.state != .disconnected {
+            requestedReconnectDelay = 0
+            lifecycle = .disconnecting(lifecycle.generation ?? generationCounter)
+            central.cancelPeripheralConnection(peripheral)
+            startDisconnectTimeout()
+            return
+        }
+        finishAttempt(reconnectAfter: 0, stopReason: .peripheralReset)
+    }
+
+    /// Wait passively in `.waitingReconnect` with `.idleSleep` without scanning or
+    /// initiating BLE connections; wakes only when the remote itself sends HID activity
+    /// or reconnects to macOS Bluetooth (`BTLEServer`).
+    func enterPassiveIdleSleepWait() {
+        guard shouldRun, !systemSuspension.isSuspended, targetIdentifier != nil else { return }
+        stopScan()
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        if central == nil {
+            generationCounter &+= 1
+            let generation = generationCounter
+            centralGeneration = generation
+            lifecycle = .waitingReconnect(generation)
+            central = CBCentralManager(
+                delegate: self,
+                queue: .main,
+                options: [CBCentralManagerOptionShowPowerAlertKey: true]
+            )
+        } else if case .stopped = lifecycle {
+            generationCounter &+= 1
+            lifecycle = .waitingReconnect(generationCounter)
+        }
+        publishReconnectingState()
+        monitorRemoteWake()
     }
 }

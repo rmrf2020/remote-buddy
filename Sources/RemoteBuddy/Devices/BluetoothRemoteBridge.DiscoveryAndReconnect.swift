@@ -26,9 +26,14 @@ extension BluetoothRemoteBridge {
     /// Called only for activity routed to this saved remote's HID profile.
     func recoverAfterRemoteActivity(reason: String) {
         guard shouldRun, !systemSuspension.isSuspended else { return }
+        if lifecycle.isReady {
+            resetIdleDisconnectTimer(reason: reason)
+            return
+        }
         // HID can arrive while a cached connect is already in flight.
-        if !lifecycle.isReady { reconnectPolicy.recordRemoteActivity() }
-        guard canRecoverRemoteWake, central?.state == .poweredOn else { return }
+        reconnectPolicy.recordRemoteActivity()
+        let canWakeFromStopped = targetIdentifier != nil && lifecycle == .stopped
+        guard (canRecoverRemoteWake && central?.state == .poweredOn) || canWakeFromStopped else { return }
         AppLogger.shared.write("BLE WAKE RECOVERY trigger=\(reason) phase=\(lifecycle) result=retry_now")
         remoteWakeStartedAt = ProcessInfo.processInfo.systemUptime
         reconnectPolicy.reset(allowWaitingForWake: false)
@@ -175,6 +180,16 @@ extension BluetoothRemoteBridge {
               lifecycle == .scanning(generation),
               central.state == .poweredOn
         else { return }
+        if targetIdentifier != nil, reconnectPolicy.isIdleSleepPaused {
+            stopScan()
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            lifecycle = .waitingReconnect(generation)
+            publishReconnectingState()
+            monitorRemoteWake()
+            AppLogger.shared.write("BLE IDLE_SLEEP phase=passive_wait reason=discover_skipped")
+            return
+        }
         resetPeripheral()
         ignoredUnrelatedDiscoveryCount = 0
         runDiscoverySequence(
@@ -515,6 +530,7 @@ extension BluetoothRemoteBridge {
         unacknowledgedWrites.reset()
         disconnectWatchdog.cancel()
         stopBatteryPolling(reason: "peripheral_reset")
+        cancelIdleDisconnectTimer()
         deviceInformation = RemoteDeviceInformation()
         peripheral?.delegate = nil
         peripheral = nil
@@ -789,6 +805,15 @@ extension BluetoothRemoteBridge {
 
         publishReconnectingState()
         lifecycle = .waitingReconnect(finishedGeneration)
+        if targetIdentifier != nil, reconnectPolicy.isIdleSleepPaused {
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            AppLogger.shared.write(
+                "BLE IDLE_SLEEP phase=passive_wait reason=no_active_scan_or_reconnect"
+            )
+            monitorRemoteWake()
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self,
                   self.shouldRun,

@@ -169,6 +169,22 @@ extension BluetoothRemoteBridge: @preconcurrency CBCentralManagerDelegate {
         central: CBCentralManager,
         generation: UInt64
     ) {
+        if event == .poweredOn,
+           shouldRun,
+           !systemSuspension.isSuspended,
+           targetIdentifier != nil,
+           reconnectPolicy.isIdleSleepPaused {
+            transientUnauthorizedRetryCount = 0
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+            lifecycle = .waitingReconnect(generation)
+            publishReconnectingState()
+            monitorRemoteWake()
+            AppLogger.shared.write(
+                "BLE IDLE_SLEEP phase=passive_wait reason=central_powered_on"
+            )
+            return
+        }
         let transition = applyCentralRecoveryTransition(event, generation: generation)
         if transition.shouldReleaseCentral {
             resetPeripheral(reason: .centralReleased)
@@ -317,11 +333,18 @@ extension BluetoothRemoteBridge: @preconcurrency CBCentralManagerDelegate {
             shouldBypassCachedTarget = false
         }
         let nsError = error as NSError?
+        let isPeripheralInitiated = nsError?.domain == CBErrorDomain &&
+            nsError?.code == CBError.peripheralDisconnected.rawValue
+        let isConnectionTimeout = nsError?.domain == CBErrorDomain &&
+            nsError?.code == CBError.connectionTimeout.rawValue
         let pauseCachedTarget = BluetoothReconnectPolicy.shouldPauseCachedTargetOnDisconnect(
             phase: lifecycle,
-            isPeripheralInitiated: nsError?.domain == CBErrorDomain &&
-                nsError?.code == CBError.peripheralDisconnected.rawValue
+            isPeripheralInitiated: isPeripheralInitiated,
+            isConnectionTimeout: isConnectionTimeout
         )
+        if pauseCachedTarget, targetIdentifier != nil {
+            systemConnectedWakeGate.recordUnreadyFailure()
+        }
         AppLogger.shared.write(
             "BLE DISCONNECTED phase=\(lifecycle) is_reconnecting=\(isReconnecting.map(String.init) ?? "unknown") " +
                 AppLogger.optionalErrorFields(error)
@@ -877,6 +900,7 @@ extension BluetoothRemoteBridge {
     @discardableResult
     func handleVendorTVControlPacket(_ data: Data) -> Bool {
         guard let event = G9N9NProtocol.parseVendorTVKeyNotification(data) else { return false }
+        resetIdleDisconnectTimer(reason: "vendor_tv_button")
         delegate?.bluetoothBridge(self, didReceiveVendorButtonEvent: event.button, isDown: event.isDown)
         return true
     }

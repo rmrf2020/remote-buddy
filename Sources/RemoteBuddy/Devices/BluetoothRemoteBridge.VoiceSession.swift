@@ -33,6 +33,7 @@ extension BluetoothRemoteBridge {
         localMicrophoneCloseRequested = false
         cancelledMicrophoneOpenAt = nil
         microphoneOpened = true
+        cancelIdleDisconnectTimer()
         hostMicrophoneOpenSentAt = nowUptime()
         hostMicrophoneOpenUsedCaptureMode = useCaptureMode
         if useCaptureMode {
@@ -772,6 +773,7 @@ extension BluetoothRemoteBridge {
         case .xiaomi: "MI RC"
         }
         state = .ready(peripheral.name ?? fallbackName)
+        resetIdleDisconnectTimer(reason: "ready")
     }
 
     func scheduleMicrophoneKeepalive() {
@@ -828,6 +830,7 @@ extension BluetoothRemoteBridge {
         lastVoiceStartIsPhysicalPress = initiatedByPhysicalPress
         lastStopAt = nil
         microphoneOpened = true
+        cancelIdleDisconnectTimer()
         scheduleMicrophoneKeepalive()
         scheduleAudioStallWatchdog()
         AppLogger.shared.write("ATVV STREAM START session=\(sessionID)")
@@ -875,6 +878,9 @@ extension BluetoothRemoteBridge {
             }
         )
         lastStopAt = nowUptime()
+        if lifecycle.isReady, !microphoneOpened {
+            resetIdleDisconnectTimer(reason: "voice_stopped")
+        }
     }
 
     func handleRemoteStreamStop(reason: BluetoothVoiceStopReason) {
@@ -888,6 +894,9 @@ extension BluetoothRemoteBridge {
         cancelStreamStopWatchdog()
         stopStreaming(reason: reason)
         localMicrophoneCloseRequested = false
+        if lifecycle.isReady {
+            resetIdleDisconnectTimer(reason: "remote_voice_stopped")
+        }
     }
 
     func handleAudio(_ data: Data) {

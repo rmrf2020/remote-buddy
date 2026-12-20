@@ -59,13 +59,13 @@ struct BluetoothLifecycleTests {
         #expect(!duplicateConsume)
     }
 
-    @Test func batteryPollingOnlyRunsWithoutAnActiveNotificationSubscription() {
+    @Test func batteryPollingIsDisabledToAllowRemoteDeepSleep() {
         #expect(BluetoothBatteryPollingPolicy.interval == 1_800)
-        #expect(BluetoothBatteryPollingPolicy.shouldPoll(
+        #expect(!BluetoothBatteryPollingPolicy.shouldPoll(
             supportsNotifications: false,
             isNotifying: false
         ))
-        #expect(BluetoothBatteryPollingPolicy.shouldPoll(
+        #expect(!BluetoothBatteryPollingPolicy.shouldPoll(
             supportsNotifications: true,
             isNotifying: false
         ))

@@ -454,41 +454,57 @@ extension BluetoothLifecycleTests {
         bridge.shouldRun = true
 
         // 1. Ready remote disconnecting itself (CBError.peripheralDisconnected, code 7 / HCI 0x13 idle sleep)
-        //    must pause blind cached connects immediately so subsequent discovery stays passive.
+        //    must enter passive idle-sleep wait without scheduling automatic reconnect/scan timers.
         bridge.simulateReadyStateForTesting()
         let idleDisconnectError = NSError(
             domain: CBErrorDomain,
             code: CBError.peripheralDisconnected.rawValue
         )
         bridge.handleDisconnect(error: idleDisconnectError)
-        #expect(reconnectSchedules == 1)
+        #expect(reconnectSchedules == 0)
         #expect(bridge.cachedTargetFailureCountForTesting == BluetoothReconnectPolicy.maximumCachedTargetFailures)
         #expect(!bridge.allowsCachedTargetRetrievalForTesting)
-        #expect(!bridge.advanceCachedTargetRetrievalPermissionForTesting())
-        #expect(!bridge.advanceCachedTargetRetrievalPermissionForTesting())
+        #expect(bridge.cachedTargetPauseReason == .idleSleep)
+        #expect(bridge.isSystemConnectedWakeSuppressedForTesting)
 
-        // Manual reconnect or system wake still restores cached-target retrieval.
+        // System wake does NOT wake an idle-sleeping remote; manual reconnect does.
         bridge.recoverVoiceLink(reason: "system_wake")
-        #expect(reconnectSchedules == 2)
+        #expect(reconnectSchedules == 0)
+        #expect(bridge.cachedTargetPauseReason == .idleSleep)
+
+        bridge.reconnectNow(trigger: .manual)
+        #expect(reconnectSchedules == 1)
         #expect(bridge.cachedTargetFailureCountForTesting == 0)
         #expect(bridge.allowsCachedTargetRetrievalForTesting)
 
-        // 2. Non-idle disconnect errors from .ready (e.g. connectionTimeout) still allow immediate cached reconnect.
+        // 2. Connection timeout from .ready (common when dry-cell remotes drop RF directly on sleep)
+        //    also enters passive idle sleep instead of blindly reconnecting.
         bridge.simulateReadyStateForTesting()
         let timeoutError = NSError(
             domain: CBErrorDomain,
             code: CBError.connectionTimeout.rawValue
         )
         bridge.handleDisconnect(error: timeoutError)
-        #expect(reconnectSchedules == 3)
-        #expect(bridge.cachedTargetFailureCountForTesting == 0)
-        #expect(bridge.allowsCachedTargetRetrievalForTesting)
+        #expect(reconnectSchedules == 1)
+        #expect(bridge.cachedTargetPauseReason == .idleSleep)
+        #expect(!bridge.allowsCachedTargetRetrievalForTesting)
 
-        // 3. Disconnect during .discovering only bypasses a single discovery pass without exhausting cached budget.
+        // 3. Explicit idle-sleep disconnect releases GATT and enters passive wait without scheduling reconnect.
+        bridge.reconnectNow(trigger: .manual)
+        bridge.simulateReadyStateForTesting()
+        let schedulesBeforeIdle = reconnectSchedules
+        bridge.enterIdleSleepDisconnect()
+        #expect(reconnectSchedules == schedulesBeforeIdle)
+        #expect(bridge.cachedTargetPauseReason == .idleSleep)
+        #expect(bridge.isSystemConnectedWakeSuppressedForTesting)
+
+        // 4. Disconnect during .discovering only bypasses a single discovery pass without exhausting cached budget.
+        bridge.reconnectNow(trigger: .manual)
+        let schedulesBeforeDiscoverDrop = reconnectSchedules
         bridge.generationCounter &+= 1
         bridge.lifecycle = .discovering(bridge.generationCounter)
         bridge.handleDisconnect(error: idleDisconnectError)
-        #expect(reconnectSchedules == 4)
+        #expect(reconnectSchedules == schedulesBeforeDiscoverDrop + 1)
         #expect(bridge.cachedTargetFailureCountForTesting == 0)
         #expect(!bridge.allowsCachedTargetRetrievalForTesting)
         #expect(!bridge.advanceCachedTargetRetrievalPermissionForTesting())
